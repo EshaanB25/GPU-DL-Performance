@@ -17,7 +17,7 @@ CuPy, cuBLAS, cuDNN.
 |---|---|
 | Mixed precision (FP16) vs strict FP32, batch 256 | **1.55x** training throughput, **73%** less peak memory |
 | BF16 vs FP32, batch 256 | 1.44x throughput, 73% less memory |
-| Where the GPU time goes | Three convolution branches: >99% of forward time; backward pass ~2/3 of each step |
+| Where the GPU time goes | Three convolution branches: ~98% of forward time (97.9–98.7% across precisions); backward pass ~2/3 of each step |
 | Bottleneck after AMP | Memory-bound max-pool and batch-norm backward kernels, which lower precision barely speeds up |
 | SAFE-Net's original data pipeline (`NUM_WORKERS = 0`) | GPU waiting on data **95%** of the time (7% of GPU-only throughput) |
 | 16 DataLoader workers | **9.2x** faster training (132 -> 1,214 samples/s) |
@@ -38,7 +38,7 @@ All results: RTX 5070 Ti Laptop GPU (12 GB), GPU clock locked at 1500 MHz
 | `bench.py` | Part 1 and 4: throughput and memory sweep (`--channels-last`, `--native-bn`, `--nvtx`) |
 | `profile_run.py` | Part 2a and 4: PyTorch Profiler breakdown per block and per kernel |
 | `dataloader_test.py` | Part 2c: DataLoader worker sweep on real ASVspoof audio |
-| `matmul.cu`, `matmul_cupy.py` | Part 3: naive and tiled CUDA matmul vs cuBLAS (nvcc or CuPy) |
+| `matmul.cu`, `matmul_cupy.py` | Part 3: naive and tiled CUDA matmul vs cuBLAS (results from the CuPy version; matmul.cu is the native equivalent) |
 | `report.py` | Builds all plots and `RESULTS.md` from the CSVs |
 | `check_env.py`, `run_all.ps1` | Environment check and one-shot runner (Windows) |
 | `results/` | Outputs of the reference run: `RESULTS.md`, plots, Nsight screenshots, kernel summaries |
@@ -99,9 +99,10 @@ waiting on Python.
   spectrogram branches combined.
 * **The bottleneck moves with precision.** In FP32 the top kernels are
   arithmetic-heavy convolution gradients. Tensor cores make those so fast in
-  FP16/BF16 that they leave the top 3, and memory-bound kernels (max-pool and
-  batch-norm backward, ~7 ms/step in every precision) take over. That is
-  Amdahl's law: the parts lower precision cannot speed up cap the total gain.
+  FP16/BF16 that they leave the top 3, and kernels that are likely memory-bound
+  (max-pool and batch-norm backward, ~7 ms/step in every precision; not yet
+  confirmed with Nsight Compute) take over. That is Amdahl's law: the parts
+  lower precision cannot speed up cap the total gain.
 * **Why BF16 trails FP16 at large batches:** FP16 batch-norm backward runs a
   cuDNN kernel (6.4 ms); BF16 falls back to PyTorch's native kernel (11.1 ms).
 * **~10% of each mixed-precision step is layout conversion** (`nchwToNhwc`)
@@ -186,12 +187,13 @@ phases of each step.
 | 2048 | 1,087 | **1,360** | 10,793 |
 | 4096 | 882 | 1,270 | 11,843 |
 
-*GFLOPS, FP32 (TF32 off). Max error vs cuBLAS at most 3.9e-5 at every size.*
+*GFLOPS, FP32. TF32 not enabled in the CuPy script (CuPy default); cuBLAS math mode not separately verified. Max error vs cuBLAS at most 3.9e-5 at every size.*
 
-* **Tiled is 1.3–1.4x naive, less than textbook.** The naive kernel's warps
-  already get heavy reuse from the hardware L1/L2 caches (each warp reads the
-  same row of A and contiguous columns of B). The tiled kernel then becomes
-  shared-memory-bound: every fused multiply-add needs two shared-memory loads.
+* **Tiled is 1.25–1.44x naive, less than textbook.** (Hypothesised) The naive
+  kernel's warps already get heavy reuse from the hardware L1/L2 caches (each
+  warp reads the same row of A and contiguous columns of B). The tiled kernel
+  then becomes shared-memory-bound: every fused multiply-add needs two
+  shared-memory loads.
 * **cuBLAS is ~9x faster than tiled** because each thread computes a block of
   outputs held in registers (register tiling), so each loaded value feeds many
   multiply-adds; it also uses vectorised loads, double buffering and
@@ -302,7 +304,7 @@ The laptop could not sustain unrestricted full-GPU load, which shaped the setup:
   limited to one CPU thread, 100 timed batches; time blocked on
   `next(loader)` is the share of each step the GPU was starved.
 * **Kernel correctness:** both CUDA kernels are checked element-wise against
-  cuBLAS SGEMM in strict FP32 mode.
+  cuBLAS SGEMM (cp.matmul).
 
 ## Notes on SAFE-Net itself
 
